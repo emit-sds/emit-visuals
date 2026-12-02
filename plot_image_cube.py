@@ -192,39 +192,33 @@ def main():
             top[..., we[0]:we[1]] = 0
             right[..., we[0]:we[1]] = 0
 
-    # Color transform and skew right
+    # Color transform
     right = (right-offset)/scale
     right[right < 0] = 0
-    right = cm(right)[...,:3]
-    
-
-    skew_rate = 0.9
-    squeeze_rate = 1
-    right_x_offset = right.shape[1]*2
-    right_y_offset = right.shape[1]*2
-
-    affine_tf = skimage.transform.AffineTransform(shear=-skew_rate,
-                                                translation=[0,-right_y_offset], 
-                                                rotation=skew_rate)
-    right = skimage.transform.warp(right, inverse_map=affine_tf, order=0, clip=True, 
-                                   output_shape=(right.shape[0] + right_y_offset,right.shape[1]+right_x_offset,3))
-
-    right = trim_image(right)
-    right = skimage.transform.resize(right, (right.shape[0],int(right.shape[1]*squeeze_rate),3),order=0)
-    right[np.all(right == 0,axis=-1),:] = np.nan
-
-
-    # Color transform and skew top
+    right = cm(right)[...,:3]                    # (lines, bands, 3): the right edge's spectra
     top = cm((top-offset)/scale)[...,:3]
-    top = top.transpose([1,0,2])
-    top = top[::-1,:,:]
+    top = top.transpose([1,0,2])                 # (bands, samples, 3): the first line's spectra
 
-    top_offset = top.shape[1]
-    affine_tf = skimage.transform.AffineTransform(shear=-1.01, translation=[-2*top_offset,0])
-    top = skimage.transform.warp(top, inverse_map=affine_tf, clip=False, 
-                                   output_shape=(top_offset*4, top_offset*4,3))
+    # Oblique projection: the band axis recedes up and to the right from the
+    # front face, by depth_x pixels across and depth_y up. Sized from the scene,
+    # so the side face is exactly as tall as the front and the top exactly as
+    # wide, whatever the number of lines and samples. The depth follows the
+    # scene's overall size (geometric mean), so a long strip isn't all side.
+    n_lines, n_samples, n_bands = data_cube.shape
+    depth_x = max(1, int(round(0.35 * np.sqrt(n_lines * n_samples))))
+    depth_y = max(1, int(round(0.6 * depth_x)))
+    canvas = (n_lines + depth_y, n_samples + depth_x, 3)
 
-    top = trim_image(top)
+    def project(face, forward):
+        # forward maps (column, row) of `face` to (x, y) on the canvas; warp wants the inverse.
+        tf = skimage.transform.AffineTransform(matrix=np.vstack([forward, [0, 0, 1]]))
+        return skimage.transform.warp(face, inverse_map=tf.inverse, output_shape=canvas, order=0,
+                                      mode='constant', cval=np.nan, clip=False)
+
+    # Side: (band k, line r) -> x = samples + k*depth_x/bands, y = depth_y + r - k*depth_y/bands
+    right = project(right, [[depth_x / n_bands, 0, n_samples], [-depth_y / n_bands, 1, depth_y]])
+    # Top: (sample c, band k) -> x = c + k*depth_x/bands, y = depth_y - k*depth_y/bands
+    top = project(top, [[1, depth_x / n_bands, 0], [0, -depth_y / n_bands, depth_y]])
 
     locations = [[300, 800], [400,1200 ], [700,700] , [1150, 600]]
     front = rgb.copy()
@@ -248,21 +242,12 @@ def main():
             front[yc-30:yc-25,xc-30:xc+30,:] = np.array(colors[_i])/255.
             front[yc+25:yc+30,xc-30:xc+30,:] = np.array(colors[_i])/255.
 
-    # Set up output image
-    output_image = np.zeros((max(front.shape[0],right.shape[0]), front.shape[1]+right.shape[1], 3))
-    output_image[...] = np.nan
-
-    # size top to accomodate
-    top = skimage.transform.resize(top, (int(output_image.shape[0] - front.shape[0]),int(output_image.shape[1]),3))
-    top[np.all(top ==0,axis=-1),:] = np.nan
-    #top[np.all(top <0.1,axis=-1),:] = np.nan
-
-
-    output_image[output_image.shape[0]-front.shape[0]:,:front.shape[1],:] = front
-    output_image[output_image.shape[0]-right.shape[0]:,front.shape[1]:front.shape[1]+right.shape[1],:] = right
-
-    good_top = np.where(np.logical_and(np.all(np.isnan(top),axis=-1) == False, np.all(np.isnan(output_image[:top.shape[0],:top.shape[1],:]),axis=-1) ))
-    output_image[good_top[0],good_top[1],:] = top[good_top[0],good_top[1],:]
+    # Set up output image: the front at the bottom left, the side and top faces where they fall
+    output_image = np.full(canvas, np.nan)
+    output_image[depth_y:, :n_samples, :] = front
+    for face in (right, top):
+        drawn = ~np.all(np.isnan(face), axis=-1)
+        output_image[drawn] = face[drawn]
 
     output_image[np.isnan(output_image)] = 1
     output_image[np.all(output_image == 0,axis=-1),:] = 1
@@ -275,7 +260,7 @@ def main():
     ax = fig.add_subplot(spec[:,0:2])
 
     # Apply transform to image data
-    current_cmap = matplotlib.cm.get_cmap()
+    current_cmap = plt.get_cmap().copy()     # matplotlib.cm.get_cmap was removed in matplotlib 3.9
     current_cmap.set_bad(color='white')
     plt.imshow(output_image)
     plt.axis('off')
